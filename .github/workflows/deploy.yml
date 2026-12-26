@@ -1,0 +1,126 @@
+name: Deploy to debianhome
+
+# Reusable: deploys the caller repo's compose app to debianhome. See README.md.
+#
+# The runner joins the tailnet through Tailscale workload identity federation (GitHub OIDC,
+# no stored credential) and logs in as `deploy` through Tailscale SSH (no key). The caller
+# repo needs no deploy secrets: only its app's own secrets, in its GitHub environment.
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App name; the compose project and /opt/apps/<app>. Lowercase, digits, dashes.
+        type: string
+        required: true
+      deploy-dir:
+        description: Directory in the caller repo shipped to the server.
+        type: string
+        default: deploy
+      compose-file:
+        description: Compose file, relative to deploy-dir.
+        type: string
+        default: docker-compose.yml
+      environment:
+        description: GitHub environment whose secrets and variables become the app's .env.
+        type: string
+        default: production
+      host:
+        description: Tailnet machine name of the server.
+        type: string
+        default: debianhome
+
+permissions: {}
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.app }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      packages: read # lets the server pull the caller's private GHCR images
+      id-token: write # Tailscale federation, and finding this workflow's own commit
+    concurrency:
+      group: homelab-deploy-${{ inputs.app }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # A reusable workflow cannot see its own ref in any context, but the OIDC token names
+      # it, so the server script shipped is always the one from this workflow's commit.
+      - name: Find this workflow's commit
+        id: self
+        run: |
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=homelab-actions" | jq -r .value)
+          sha=$(python3 -c 'import sys,json,base64
+          p=sys.argv[1].split(".")[1]
+          print(json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4)))["job_workflow_sha"])' "$token")
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: gbrzeczek/homelab-actions
+          ref: ${{ steps.self.outputs.sha }}
+          path: .homelab-actions
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Bundle the deploy directory and .env
+        env:
+          APP: ${{ inputs.app }}
+          DEPLOY_DIR: ${{ inputs.deploy-dir }}
+          COMPOSE_FILE: ${{ inputs.compose-file }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          VARS_JSON: ${{ toJSON(vars) }}
+          COMMIT: ${{ github.sha }}
+          REGISTRY_AUTH: ${{ github.actor }}:${{ github.token }}
+        run: |
+          [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "::error::bad app name: $APP"; exit 1; }
+          [[ -f "$DEPLOY_DIR/$COMPOSE_FILE" ]] || { echo "::error::$DEPLOY_DIR/$COMPOSE_FILE not found"; exit 1; }
+          umask 077
+          mkdir -p bundle/app
+          git archive "HEAD:$DEPLOY_DIR" | tar -x -C bundle/app
+          cp .homelab-actions/scripts/homelab-deploy bundle/
+          printf '%s' "$COMPOSE_FILE" >bundle/compose-file
+          printf '%s' "$REGISTRY_AUTH" >bundle/registry-auth
+
+          # The environment's variables and secrets (secrets win), minus platform names.
+          env_json=$(jq -n '(env.VARS_JSON | fromjson) + (env.SECRETS_JSON | fromjson)
+            | with_entries(select(.key | test("^github_token$|^(DEPLOY|TS|ACTIONS|HOMELAB)_|^(IMAGE_TAG|APP_DIR)$"; "i") | not))')
+          bad=$(jq -r --arg q "'" 'to_entries[] | select((.key | test("^[A-Za-z_][A-Za-z0-9_]*$") | not)
+            or (.value | contains("\n") or contains($q))) | .key' <<<"$env_json")
+          [[ -z "$bad" ]] || { echo "::error::bad name, or newline/single quote in value: $bad"; exit 1; }
+          {
+            jq -r --arg q "'" 'to_entries[] | "\(.key)=\($q)\(.value)\($q)"' <<<"$env_json"
+            printf "IMAGE_TAG='%s'\nAPP_DIR='/opt/apps/%s'\n" "$COMMIT" "$APP"
+          } >bundle/app/.env
+          echo "Variables in .env: $(jq -r 'keys | join(", ")' <<<"$env_json") IMAGE_TAG APP_DIR"
+
+      - uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: T5Z7P6Wc7121CNTRL-kqFYUaYvkS11CNTRL
+          audience: api.tailscale.com/T5Z7P6Wc7121CNTRL-kqFYUaYvkS11CNTRL
+          tags: tag:ci
+
+      # Tailscale SSH: the tailnet authenticates both ends (WireGuard keys) and the tailnet
+      # policy lets tag:ci in as `deploy`, so there is no key and no known_hosts to keep.
+      - name: Deploy
+        env:
+          HOST: ${{ inputs.host }}
+          APP: ${{ inputs.app }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          ip=$(tailscale ip -4 "$HOST")
+          tar -czf - -C bundle . | ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "deploy@$ip" \
+            "set -eu; umask 077; t=\$(mktemp -d); trap 'rm -rf -- \"\$t\"' EXIT
+             tar -xzf - -C \"\$t\" --no-same-owner
+             bash \"\$t/homelab-deploy\" \"\$t\" '$APP' '$COMMIT'"
+
+      - name: Clean up
+        if: always()
+        run: rm -rf bundle

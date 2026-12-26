@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Runs on the server as `deploy`, started by .github/workflows/deploy.yml over Tailscale SSH.
+# Nothing is installed on the server: the workflow ships this script with every deploy.
+#
+#   homelab-deploy <bundle-dir> <app> <commit>
+#
+# <bundle-dir> holds:
+#   app/              the app repo's deploy directory plus the generated .env
+#   registry-auth     optional, `<user>:<token>` for ghcr.io, valid for the job only
+#
+# Layout on the server, created on first deploy:
+#   $HOMELAB_APPS_ROOT/<app>/current/    what is running
+#   $HOMELAB_APPS_ROOT/<app>/previous/   the deploy before, for rollback
+# The compose project is always named <app>, wherever its files live.
+set -euo pipefail
+
+APPS_ROOT="${HOMELAB_APPS_ROOT:-/opt/apps}"
+WAIT_TIMEOUT="${HOMELAB_WAIT_TIMEOUT:-180}"
+
+log() { printf '%s  %s\n' "$(date -u +%H:%M:%S)" "$*"; }
+die() { log "ERROR: $*" >&2; exit 1; }
+
+compose_in() { # compose_in <dir> <args...>
+  local dir="$1"; shift
+  docker compose -p "$APP" --project-directory "$dir" -f "$dir/$COMPOSE_FILE" "$@"
+}
+
+images_of() { # images referenced by the deploy in <dir>, if any
+  [[ -f "$1/$COMPOSE_FILE" ]] && compose_in "$1" config --images 2>/dev/null || true
+}
+
+main() {
+  [[ $# -eq 3 ]] || die "usage: homelab-deploy <bundle-dir> <app> <commit>"
+  local bundle="$1"
+  APP="$2"
+  local commit="$3"
+  [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad app name: $APP"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "bad commit: $commit"
+  [[ -d "$bundle/app" ]] || die "bundle has no app/"
+  COMPOSE_FILE="$(cat "$bundle/compose-file")"
+  [[ "$COMPOSE_FILE" != */..* && "$COMPOSE_FILE" != /* ]] || die "bad compose file: $COMPOSE_FILE"
+  [[ -f "$bundle/app/$COMPOSE_FILE" ]] || die "bundle has no $COMPOSE_FILE"
+  grep -qx "IMAGE_TAG='$commit'" "$bundle/app/.env" || die "bundle is not for $commit"
+
+  local root="$APPS_ROOT/$APP"
+  mkdir -p "$root" || die "cannot create $root (is $APPS_ROOT writable by $(id -un)?)"
+  exec 9>"$root/.lock"
+  flock -w 600 9 || die "another deploy of $APP is still running"
+
+  # Pull before touching what runs, with a throwaway Docker config.
+  local docker_config
+  docker_config="$(mktemp -d)"
+  # shellcheck disable=SC2064 # expand now
+  trap "rm -rf -- '$docker_config'" EXIT
+  if [[ -f "$bundle/registry-auth" ]]; then
+    printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
+      "$(tr -d '\n' <"$bundle/registry-auth" | base64 -w0)" >"$docker_config/config.json"
+  fi
+  log "pulling images for $APP@${commit:0:7}"
+  DOCKER_CONFIG="$docker_config" compose_in "$bundle/app" pull --quiet
+
+  # Swap: current → previous, bundle → current. The old previous is dropped.
+  local discarded=""
+  if [[ -d "$root/previous" ]]; then
+    discarded="$(images_of "$root/previous")"
+    rm -rf -- "$root/previous"
+  fi
+  [[ -d "$root/current" ]] && mv "$root/current" "$root/previous"
+  cp -a "$bundle/app" "$root/current"
+
+  log "starting $APP (waiting up to ${WAIT_TIMEOUT}s for running/healthy)"
+  if compose_in "$root/current" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"; then
+    log "deployed $APP@${commit:0:7}"
+  else
+    compose_in "$root/current" ps -a || true
+    compose_in "$root/current" logs --tail 50 || true
+    if [[ -d "$root/previous" ]]; then
+      log "rolling back to the previous deploy"
+      rm -rf -- "$root/failed" && mv "$root/current" "$root/failed"
+      mv "$root/previous" "$root/current"
+      compose_in "$root/current" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" ||
+        log "ERROR: rollback did not come up healthy either"
+      die "deploy failed; rolled back (failed bundle kept in $root/failed)"
+    fi
+    die "deploy failed and there is no previous deploy to roll back to"
+  fi
+  rm -rf -- "$root/failed"
+
+  # Remove images only the dropped deploy used.
+  local keep img
+  keep="$(images_of "$root/current"; images_of "$root/previous")"
+  for img in $discarded; do
+    grep -qxF "$img" <<<"$keep" || docker image rm "$img" >/dev/null 2>&1 || true
+  done
+}
+
+main "$@"
