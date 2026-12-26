@@ -12,6 +12,12 @@
 #   $HOMELAB_APPS_ROOT/<app>/current/    what is running
 #   $HOMELAB_APPS_ROOT/<app>/previous/   the deploy before, for rollback
 # The compose project is always named <app>, wherever its files live.
+#
+# Optional hooks in the app's deploy directory, run with bash from that directory with
+# APP, IMAGE_TAG, COMPOSE_PROJECT_NAME and COMPOSE_FILE set (plain `docker compose` works):
+#   hooks/pre-up   after the pull, before anything running changes (DOCKER_CONFIG holds
+#                  the registry login, for images compose doesn't know); failure aborts
+#   hooks/check    after `up --wait` (a smoke test); failure rolls back
 set -euo pipefail
 
 APPS_ROOT="${HOMELAB_APPS_ROOT:-/opt/apps}"
@@ -22,24 +28,36 @@ die() { log "ERROR: $*" >&2; exit 1; }
 
 compose_in() { # compose_in <dir> <args...>
   local dir="$1"; shift
-  docker compose -p "$APP" --project-directory "$dir" -f "$dir/$COMPOSE_FILE" "$@"
+  docker compose -p "$APP" --project-directory "$dir" -f "$dir/$COMPOSE_REL" "$@"
+}
+
+run_hook() { # run_hook <dir> <name>
+  local dir="$1" name="$2" file="$1/$COMPOSE_REL"
+  [[ -f "$dir/hooks/$name" ]] || return 0
+  log "running hooks/$name"
+  (
+    cd "$dir"
+    export APP IMAGE_TAG="$COMMIT" COMPOSE_PROJECT_NAME="$APP" COMPOSE_FILE="$file"
+    bash "hooks/$name"
+  )
 }
 
 images_of() { # images referenced by the deploy in <dir>, if any
-  [[ -f "$1/$COMPOSE_FILE" ]] && compose_in "$1" config --images 2>/dev/null || true
+  [[ -f "$1/$COMPOSE_REL" ]] && compose_in "$1" config --images 2>/dev/null || true
 }
 
 main() {
   [[ $# -eq 3 ]] || die "usage: homelab-deploy <bundle-dir> <app> <commit>"
   local bundle="$1"
   APP="$2"
-  local commit="$3"
+  COMMIT="$3"
+  local commit="$COMMIT"
   [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad app name: $APP"
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "bad commit: $commit"
   [[ -d "$bundle/app" ]] || die "bundle has no app/"
-  COMPOSE_FILE="$(cat "$bundle/compose-file")"
-  [[ "$COMPOSE_FILE" != */..* && "$COMPOSE_FILE" != /* ]] || die "bad compose file: $COMPOSE_FILE"
-  [[ -f "$bundle/app/$COMPOSE_FILE" ]] || die "bundle has no $COMPOSE_FILE"
+  COMPOSE_REL="$(cat "$bundle/compose-file")"
+  [[ "$COMPOSE_REL" != */..* && "$COMPOSE_REL" != /* ]] || die "bad compose file: $COMPOSE_REL"
+  [[ -f "$bundle/app/$COMPOSE_REL" ]] || die "bundle has no $COMPOSE_REL"
   grep -qx "IMAGE_TAG='$commit'" "$bundle/app/.env" || die "bundle is not for $commit"
 
   local root="$APPS_ROOT/$APP"
@@ -58,6 +76,7 @@ main() {
   fi
   log "pulling images for $APP@${commit:0:7}"
   DOCKER_CONFIG="$docker_config" compose_in "$bundle/app" pull --quiet
+  DOCKER_CONFIG="$docker_config" run_hook "$bundle/app" pre-up || die "hooks/pre-up failed; nothing changed"
 
   # Swap: current → previous, bundle → current. The old previous is dropped.
   local discarded=""
@@ -69,7 +88,8 @@ main() {
   cp -a "$bundle/app" "$root/current"
 
   log "starting $APP (waiting up to ${WAIT_TIMEOUT}s for running/healthy)"
-  if compose_in "$root/current" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"; then
+  if compose_in "$root/current" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" &&
+    run_hook "$root/current" check; then
     log "deployed $APP@${commit:0:7}"
   else
     compose_in "$root/current" ps -a || true

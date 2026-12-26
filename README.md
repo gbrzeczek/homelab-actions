@@ -17,9 +17,10 @@ repo's `production` environment.
    - creates `/opt/apps/<app>/` on the first deploy;
    - pulls the images with the job's short-lived token;
    - moves `current/` to `previous/` and unpacks the new bundle as `current/`;
-   - runs `docker compose up -d --wait`;
+   - runs the optional `pre-up` hook, then `docker compose up -d --wait`, then the
+     optional `check` hook;
    - rolls back to `previous/` if containers aren't running, or aren't healthy when they
-     define a healthcheck, within 180 s;
+     define a healthcheck, within 180 s, or if `check` fails;
    - removes images that only the dropped deploy used.
 
 ## Use in an app repo
@@ -60,6 +61,17 @@ jobs:
   rolls back if it fails.
 - **Limits and ports:** set `mem_limit`, and publish no `0.0.0.0` ports.
 
+### Hooks (optional)
+
+Scripts in `deploy/hooks/`, run with bash from the deploy directory. They get `APP`,
+`IMAGE_TAG`, `COMPOSE_PROJECT_NAME` and `COMPOSE_FILE`, so a plain `docker compose exec …`
+works inside them.
+
+| Hook | Runs | If it fails |
+|---|---|---|
+| `pre-up` | after the pull, before anything running changes. `DOCKER_CONFIG` holds the registry login, for pulling images compose doesn't know about. | The deploy stops; nothing changed. |
+| `check` | after `up --wait`. Use it for a smoke test. | Rolls back to `previous/`. |
+
 ### `.env`
 
 Built from the **`production` environment** (input `environment`) of the app repo:
@@ -82,7 +94,7 @@ single quote fail the job.
 | deploy | `environment` | `production` |
 | deploy | `host` | `debianhome` |
 | build | `image` | repo name |
-| build | `context` / `file` / `build-args` | `.` / `<context>/Dockerfile` / none |
+| build | `context` / `file` / `target` / `build-args` | `.` / `<context>/Dockerfile` / last stage / none |
 | build | `push` | `true` |
 
 ## On the server
