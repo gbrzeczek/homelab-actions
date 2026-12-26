@@ -41,9 +41,14 @@ jobs:
     needs: build
     uses: gbrzeczek/homelab-actions/.github/workflows/deploy.yml@v1
     permissions: { contents: read, packages: read, id-token: write }
+    secrets: inherit
     with:
       app: myapp
 ```
+
+`secrets: inherit` makes sure the `production` environment's secrets reach the deploy job
+when it runs in this (another) repository. It also passes repo-level secrets, which then end
+up in `.env` too, except the skipped names below.
 
 ### `deploy/docker-compose.yml` contract
 
@@ -78,7 +83,8 @@ Built from the **`production` environment** (input `environment`) of the app rep
 
 - all of its variables and secrets;
 - repo-level variables are included too, because GitHub merges them into `vars`;
-- repo-level secrets are **not** included. Keep app secrets in the environment.
+- repo-level secrets only with `secrets: inherit` (recommended above). Keep app secrets in
+  the environment anyway.
 
 Skipped names: `github_token`, anything starting with `DEPLOY_`, `TS_`, `ACTIONS_` or
 `HOMELAB_`, and the reserved `IMAGE_TAG` and `APP_DIR`. Values that contain a newline or a
