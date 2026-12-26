@@ -86,6 +86,11 @@ Built from the **`production` environment** (input `environment`) of the app rep
 - repo-level secrets only with `secrets: inherit` (recommended above). Keep app secrets in
   the environment anyway.
 
+**Variables are not secret.** GitHub prints a step's environment in the job log, so every
+*variable* of the environment shows up in plain text there (secrets are masked). For a public
+repo, that log is public: keep anything private, such as e-mail addresses or IPs, as a secret,
+not a variable.
+
 Skipped names: `github_token`, anything starting with `DEPLOY_`, `TS_`, `ACTIONS_` or
 `HOMELAB_`, and the reserved `IMAGE_TAG` and `APP_DIR`. Values that contain a newline or a
 single quote fail the job.
