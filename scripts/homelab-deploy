@@ -86,6 +86,9 @@ main() {
   fi
   [[ -d "$root/current" ]] && mv "$root/current" "$root/previous"
   cp -a "$bundle/app" "$root/current"
+  # The bundle arrives under umask 077. Shipped files are not secret (they are in git), and
+  # containers running as other users must read mounted config files; .env stays private.
+  chmod -R go+rX "$root/current" && chmod 600 "$root/current/.env"
 
   log "starting $APP (waiting up to ${WAIT_TIMEOUT}s for running/healthy)"
   if compose_in "$root/current" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT" &&

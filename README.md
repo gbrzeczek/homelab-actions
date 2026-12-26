@@ -112,7 +112,7 @@ single quote fail the job.
 
 | Path | Contents |
 |---|---|
-| `/opt/apps/<app>/current/` | the running deploy: compose file, shipped files, `.env` (mode 600) |
+| `/opt/apps/<app>/current/` | the running deploy: compose file, shipped files (world-readable, so containers running as any user can read mounted config), `.env` (mode 600) |
 | `/opt/apps/<app>/previous/` | the deploy before it |
 | `/opt/apps/<app>/failed/` | the last bundle that failed and was rolled back |
 
