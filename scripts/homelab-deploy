@@ -7,11 +7,15 @@
 # <bundle-dir> holds:
 #   app/              the app repo's deploy directory plus the generated .env
 #   registry-auth     optional, `<user>:<token>` for ghcr.io, valid for the job only
+#   skip-backup       optional, empty: deploy without a backup first
 #
 # Layout on the server, created on first deploy:
 #   $HOMELAB_APPS_ROOT/<app>/current/    what is running
 #   $HOMELAB_APPS_ROOT/<app>/previous/   the deploy before, for rollback
 # The compose project is always named <app>, wherever its files live.
+#
+# An app with homelab.backup.* labels is backed up first by the homelab-backup container
+# (gbrzeczek/homelab, backup/). If that fails, the deploy stops with nothing changed.
 #
 # Optional hooks in the app's deploy directory, run with bash from that directory with
 # APP, IMAGE_TAG, COMPOSE_PROJECT_NAME and COMPOSE_FILE set (plain `docker compose` works):
@@ -40,6 +44,35 @@ run_hook() { # run_hook <dir> <name>
     export APP IMAGE_TAG="$COMMIT" COMPOSE_PROJECT_NAME="$APP" COMPOSE_FILE="$file"
     bash "hooks/$name"
   )
+}
+
+# Backs up the running app before it changes. The labels are read here, not by the backup
+# service, so that apps without data still deploy while that service is down.
+backup_first() { # backup_first <bundle-dir>
+  local bundle="$1" containers labels
+  if [[ -e "$bundle/skip-backup" ]]; then
+    log "WARNING: HOMELAB_SKIP_BACKUP is set, deploying WITHOUT a backup"
+    return 0
+  fi
+  containers="$(docker ps -aq --filter "label=com.docker.compose.project=$APP")"
+  if [[ -z "$containers" ]]; then
+    # Data without containers can't be backed up: the service finds it through them.
+    if [[ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$APP")" ]] &&
+      [[ "$(compose_in "$bundle/app" config)" == *homelab.backup.* ]]; then
+      log "$APP has volumes but no containers to back them up from"
+      return 1
+    fi
+    log "first deploy, nothing to back up"
+    return 0
+  fi
+  # shellcheck disable=SC2086 # one argument per container
+  labels="$(docker inspect --format '{{range $k, $_ := .Config.Labels}}{{println $k}}{{end}}' $containers)"
+  if [[ "$labels" != *homelab.backup.* ]]; then
+    log "the running $APP has no homelab.backup.* labels, no backup"
+    return 0
+  fi
+  log "backing up $APP"
+  timeout 1h docker exec homelab-backup homelab-backup run --pre-deploy "$APP"
 }
 
 images_of() { # images referenced by the deploy in <dir>, if any
@@ -76,6 +109,8 @@ main() {
   fi
   log "pulling images for $APP@${commit:0:7}"
   DOCKER_CONFIG="$docker_config" compose_in "$bundle/app" pull --quiet
+  backup_first "$bundle" ||
+    die "no backup, so nothing changed. Fix it and re-run, or set the variable HOMELAB_SKIP_BACKUP=true in the app's GitHub environment"
   DOCKER_CONFIG="$docker_config" run_hook "$bundle/app" pre-up || die "hooks/pre-up failed; nothing changed"
 
   # Swap: current → previous, bundle → current. The old previous is dropped.
