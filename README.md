@@ -16,6 +16,7 @@ repo's `production` environment.
    bundle from the same commit as the workflow, so nothing is installed on the server. It:
    - creates `/opt/apps/<app>/` on the first deploy;
    - pulls the images with the job's short-lived token;
+   - backs up the running app ([below](#backup-before-each-deploy)) and stops if that fails;
    - moves `current/` to `previous/` and unpacks the new bundle as `current/`;
    - runs the optional `pre-up` hook, then `docker compose up -d --wait`, then the
      optional `check` hook;
@@ -66,6 +67,18 @@ up in `.env` too, except the skipped names below.
   rolls back if it fails.
 - **Limits and ports:** set `mem_limit`, and publish no `0.0.0.0` ports.
 
+### Backup before each deploy
+
+If the running app has `homelab.backup.*` labels, the deploy first asks the server's
+`homelab-backup` service for a backup, because a rollback doesn't undo database migrations. The
+job log shows the backup's ID. **If the backup fails, the deploy stops and nothing changes.**
+
+Apps without these labels, and first deploys, go ahead without a backup.
+
+To deploy anyway, for example when the new version is what fixes the backup, set the *variable*
+`HOMELAB_SKIP_BACKUP` to `true` in the app's `production` environment and re-run. The job shows a
+warning until you remove it.
+
 ### Hooks (optional)
 
 Scripts in `deploy/hooks/`, run with bash from the deploy directory. They get `APP`,
@@ -74,7 +87,7 @@ works inside them.
 
 | Hook | Runs | If it fails |
 |---|---|---|
-| `pre-up` | after the pull, before anything running changes. `DOCKER_CONFIG` holds the registry login, for pulling images compose doesn't know about. | The deploy stops; nothing changed. |
+| `pre-up` | after the pull and the backup, before anything running changes. `DOCKER_CONFIG` holds the registry login, for pulling images compose doesn't know about. | The deploy stops; nothing changed. |
 | `check` | after `up --wait`. Use it for a smoke test. | Rolls back to `previous/`. |
 
 ### `.env`
@@ -122,6 +135,11 @@ Manual rollback:
 cd /opt/apps/<app> && mv current x && mv previous current && mv x previous
 docker compose -p <app> --project-directory current -f current/docker-compose.yml up -d --wait
 ```
+
+## Testing
+
+`test/homelab-deploy.sh` runs the server script against real Docker, with a stand-in for the
+backup service. It needs Linux, and is part of CI.
 
 ## Releasing
 

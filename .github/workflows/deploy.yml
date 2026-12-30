@@ -78,6 +78,7 @@ jobs:
           VARS_JSON: ${{ toJSON(vars) }}
           COMMIT: ${{ github.sha }}
           REGISTRY_AUTH: ${{ github.actor }}:${{ github.token }}
+          SKIP_BACKUP: ${{ vars.HOMELAB_SKIP_BACKUP }}
         run: |
           [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { echo "::error::bad app name: $APP"; exit 1; }
           [[ -f "$DEPLOY_DIR/$COMPOSE_FILE" ]] || { echo "::error::$DEPLOY_DIR/$COMPOSE_FILE not found"; exit 1; }
@@ -87,6 +88,10 @@ jobs:
           cp .homelab-actions/scripts/homelab-deploy bundle/
           printf '%s' "$COMPOSE_FILE" >bundle/compose-file
           printf '%s' "$REGISTRY_AUTH" >bundle/registry-auth
+          if [[ "$SKIP_BACKUP" == true ]]; then
+            touch bundle/skip-backup
+            echo "::warning::HOMELAB_SKIP_BACKUP is true: deploying $APP without a backup. Remove the variable afterwards."
+          fi
 
           # The environment's variables and secrets (secrets win), minus platform names.
           env_json=$(jq -n '(env.VARS_JSON | fromjson) + (env.SECRETS_JSON | fromjson)
