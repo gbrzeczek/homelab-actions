@@ -73,6 +73,10 @@ If the running app has `homelab.backup.*` labels, the deploy first asks the serv
 `homelab-backup` service for a backup, because a rollback doesn't undo database migrations. The
 job log shows the backup's ID. **If the backup fails, the deploy stops and nothing changes.**
 
+Until the deploy ends, the service starts nothing else for the app, so nobody can restore a backup
+in the middle of it. The other way round, a deploy waits (up to an hour) for a backup or restore
+that is running.
+
 Apps without these labels, and first deploys, go ahead without a backup.
 
 To deploy anyway, for example when the new version is what fixes the backup, set the *variable*

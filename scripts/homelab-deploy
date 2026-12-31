@@ -15,7 +15,8 @@
 # The compose project is always named <app>, wherever its files live.
 #
 # An app with homelab.backup.* labels is backed up first by the homelab-backup container
-# (gbrzeczek/homelab, backup/). If that fails, the deploy stops with nothing changed.
+# (gbrzeczek/homelab, backup/). If that fails, the deploy stops with nothing changed. Until the
+# deploy ends, that service starts nothing else for the app, for example a restore.
 #
 # Optional hooks in the app's deploy directory, run with bash from that directory with
 # APP, IMAGE_TAG, COMPOSE_PROJECT_NAME and COMPOSE_FILE set (plain `docker compose` works):
@@ -46,23 +47,21 @@ run_hook() { # run_hook <dir> <name>
   )
 }
 
-# Backs up the running app before it changes. The labels are read here, not by the backup
-# service, so that apps without data still deploy while that service is down.
-backup_first() { # backup_first <bundle-dir>
-  local bundle="$1" containers labels
-  if [[ -e "$bundle/skip-backup" ]]; then
-    log "WARNING: HOMELAB_SKIP_BACKUP is set, deploying WITHOUT a backup"
-    return 0
-  fi
+# Backs up the running app before it changes, and holds it until this script ends, so that no
+# restore from the backup UI gets in between. The labels are read here, not by the backup service,
+# so that apps without data still deploy while that service is down.
+backup_and_hold() { # backup_and_hold <bundle-dir>
+  local bundle="$1" skip="" containers labels
+  [[ -e "$bundle/skip-backup" ]] && skip=1
   containers="$(docker ps -aq --filter "label=com.docker.compose.project=$APP")"
   if [[ -z "$containers" ]]; then
     # Data without containers can't be backed up: the service finds it through them.
-    if [[ -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$APP")" ]] &&
+    if [[ -z "$skip" && -n "$(docker volume ls -q --filter "label=com.docker.compose.project=$APP")" ]] &&
       [[ "$(compose_in "$bundle/app" config)" == *homelab.backup.* ]]; then
       log "$APP has volumes but no containers to back them up from"
       return 1
     fi
-    log "first deploy, nothing to back up"
+    log "no running $APP, nothing to back up"
     return 0
   fi
   # shellcheck disable=SC2086 # one argument per container
@@ -71,8 +70,25 @@ backup_first() { # backup_first <bundle-dir>
     log "the running $APP has no homelab.backup.* labels, no backup"
     return 0
   fi
-  log "backing up $APP"
-  timeout 1h docker exec homelab-backup homelab-backup run --pre-deploy "$APP"
+  if [[ -n "$skip" ]]; then
+    log "WARNING: HOMELAB_SKIP_BACKUP is set, deploying WITHOUT a backup"
+    hold || log "WARNING: the backup service does not answer, so a restore could start during this deploy"
+    return 0
+  fi
+  log "backing up $APP (after a backup or restore that is running)"
+  hold --backup
+}
+
+# The service prints "held" when the app is ours, and lets go when its input closes, which also
+# happens if this script dies.
+hold() { # hold [--backup]
+  local pipe="$work/held" answer=""
+  mkfifo "$pipe"
+  # shellcheck disable=SC2034 # it only has to stay open
+  exec {hold_fd}> >(exec docker exec -i homelab-backup homelab-backup hold "$@" "$APP" >"$pipe")
+  read -r -t 3600 answer <"$pipe" || true
+  rm -f "$pipe"
+  [[ "$answer" == held ]]
 }
 
 images_of() { # images referenced by the deploy in <dir>, if any
@@ -99,17 +115,17 @@ main() {
   flock -w 600 9 || die "another deploy of $APP is still running"
 
   # Pull before touching what runs, with a throwaway Docker config.
-  local docker_config
-  docker_config="$(mktemp -d)"
-  # shellcheck disable=SC2064 # expand now
-  trap "rm -rf -- '$docker_config'" EXIT
+  work="$(mktemp -d)"
+  trap 'rm -rf -- "$work"' EXIT
+  local docker_config="$work/docker"
+  mkdir "$docker_config"
   if [[ -f "$bundle/registry-auth" ]]; then
     printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
       "$(tr -d '\n' <"$bundle/registry-auth" | base64 -w0)" >"$docker_config/config.json"
   fi
   log "pulling images for $APP@${commit:0:7}"
   DOCKER_CONFIG="$docker_config" compose_in "$bundle/app" pull --quiet
-  backup_first "$bundle" ||
+  backup_and_hold "$bundle" ||
     die "no backup, so nothing changed. Fix it and re-run, or set the variable HOMELAB_SKIP_BACKUP=true in the app's GitHub environment"
   DOCKER_CONFIG="$docker_config" run_hook "$bundle/app" pre-up || die "hooks/pre-up failed; nothing changed"
 
