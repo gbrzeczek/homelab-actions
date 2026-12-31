@@ -24,14 +24,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
-backup_service() { # backup_service <exit code>: records its arguments, then exits with the code
+# A stand-in that records its arguments. With exit code 0 it behaves like the real "hold": it
+# answers "held" and stays until its input closes.
+backup_service() { # backup_service <exit code>
   docker rm -f homelab-backup >/dev/null 2>&1 || true
   docker run -d --init --name homelab-backup "$image" sh -c \
-    "printf '#!/bin/sh\necho \"\$@\" >>/calls\nexit $1\n' >/bin/homelab-backup
+    "printf '#!/bin/sh\necho \"\$@\" >>/calls\n[ $1 = 0 ] || exit $1\necho held\ntouch /holding\ncat >/dev/null\nrm /holding\n' >/bin/homelab-backup
      chmod +x /bin/homelab-backup; touch /calls; sleep 3600" >/dev/null
   until docker exec homelab-backup test -e /calls; do sleep 0.2; done
 }
 calls() { docker exec homelab-backup cat /calls; }
+let_go() { # the hold ends soon
+  for _ in $(seq 50); do
+    docker exec homelab-backup test -e /holding || return 0
+    sleep 0.2
+  done
+  return 1
+}
 
 n=0
 deploy() { # deploy <label> [skip]: sets $status, $out and $commit
@@ -54,6 +63,10 @@ services:
 volumes:
   data:
 YAML
+  if [[ -n "${hook-}" ]]; then
+    mkdir "$bundle/app/hooks"
+    printf '%s\n' "$hook" >"$bundle/app/hooks/check"
+  fi
   status=0
   out="$(bash "$script" "$bundle" "$app" "$commit" 2>&1)" || status=$?
 }
@@ -85,7 +98,8 @@ check "backup service missing: stops" stopped_at "$(printf '%040d' 2)"
 backup_service 0
 deploy homelab.backup.paths
 check "backup works: deploys" deployed
-check "  after exactly one backup of the app" test "$(calls)" = "run --pre-deploy $app"
+check "  after exactly one backup of the app" test "$(calls)" = "hold --backup $app"
+check "  and lets the app go afterwards" let_go
 good="$commit"
 
 backup_service 1
@@ -94,15 +108,30 @@ check "backup fails: stops" stopped_at "$good"
 
 deploy homelab.backup.paths skip
 check "backup fails, but skipped: deploys" deployed
-check "  without asking for a backup" test "$(calls | wc -l)" -eq 1
+check "  without asking for a backup" test "$(calls | tail -n 1)" = "hold $app"
 
 backup_service 0
+hook='docker exec homelab-backup test -e /holding'
+deploy homelab.backup.paths
+check "holds the app while it starts" deployed
+
+hook='sleep 60'
+deploy homelab.backup.paths &
+until docker exec homelab-backup test -e /holding; do sleep 0.2; done
+sleep 1
+pkill -9 -f "homelab-deploy $tmp" || true
+pkill -9 -f 'sleep 60' || true
+wait || true
+hook=""
+check "a killed deploy lets the app go" let_go
+
 remove_app
 deploy homelab.backup.paths
 check "data without containers: stops" test "$status" -ne 0
 check "  and starts nothing" test -z "$(docker ps -aq --filter "label=com.docker.compose.project=$app")"
 
 docker volume rm "${app}_data" >/dev/null
+backup_service 0
 deploy homelab.backup.paths
 check "first deploy: goes ahead" deployed
 check "  without a backup" test -z "$(calls)"
